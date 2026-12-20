@@ -1,0 +1,231 @@
+#!/bin/zsh -f
+# Genshin MSync Patch · macOS · ARM64
+emulate -LR zsh
+set -eu
+setopt pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
+readonly VERSION=1.0.0 BUILD=27.0.0.41428 RELEASE=20261211
+readonly NAME='CrossOver Preview-Genshin-MSyncFix.app'
+readonly LIB='Contents/SharedSupport/CrossOver/lib/wine/aarch64-unix/ntdll.so'
+readonly LOADER="${LIB:h}/wine.app/Contents/MacOS/wine"
+readonly ORIGINAL=127f0c0f22a1958cb5f1e092c2174253c88db5271a34751dc6bd4bcb4e3cf149
+readonly UNSIGNED_PATCH=61d970aab85fbcb35f2b54d6f802ac3ea1503ea8417b52a09898e7433de8238e
+readonly PATCHED=45ab53537fc7132662c69cfc5f28d9814d09ea03cf81c58c993b7bdedb6598eb
+readonly REQ='anchor apple generic and identifier "com.codeweavers.CrossOver" and certificate leaf[subject.OU] = "9C6B7X7Z8E"'
+readonly STATE="$HOME/Library/Application Support/Genshin-MSync-Patch"
+readonly LOGS="$HOME/Library/Logs/Genshin-MSync-Patch"
+action=${1:-help}
+(( $# == 0 )) || shift
+src='' out='' stage='' reveal=1 yes=0
+usage() {
+  print '用法：genshin-msync-patch install|diagnose|remove [--source 原版.app] [--output-dir 目录] [--no-reveal] [--yes]'
+  print '默认从 /Applications 或 ~/Applications 读取原版。--yes 仅用于确认移除本工具创建的副本。'
+}
+case $action in
+  install|diagnose|remove) ;;
+  help|--help|-h) usage; exit 0 ;;
+  *) usage; exit 2 ;;
+esac
+while (( $# )); do
+  case $1 in
+    --source|--output-dir)
+      [[ -n ${2:-} ]] || { usage; exit 2; }
+      if [[ $1 == --source ]]; then src=${2:a}; else out=${2:a}; fi
+      shift 2 ;;
+    --no-reveal) reveal=0; shift ;;
+    --yes) yes=1; shift ;;
+    *) usage; exit 2 ;;
+  esac
+done
+[[ $EUID != 0 ]] || { print -u2 '请用普通账户运行，不要使用 sudo。'; exit 1; }
+mkdir -p "$LOGS"
+log=$(mktemp "$LOGS/$(date +%Y%m%d-%H%M%S)-$action.XXXXXX")
+exec > >(tee -a "$log") 2>&1
+print "原神 MSync 传送修复  v$VERSION"
+print "日志：$log"
+function fail { print -r -- "未完成：$*" >&2; exit 1; }
+function cleanup {
+  local rc=$?
+  if [[ -n $stage && -d $stage && ! -L $stage && ${stage:t} == .Genshin-MSync.* ]]; then
+    rm -rf -- "$stage" || print -u2 "临时目录清理失败：$stage"
+  fi
+  (( rc == 0 )) || print -u2 "操作已停止。请查看上方提示或运行「诊断环境.command」。"
+  return $rc
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+function sha { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+function meta { plutil -extract "$2" raw -o - "$1/Contents/Info.plist"; }
+function present { [[ -e $1 || -L $1 ]]; }
+function verify_app { codesign --verify --deep --strict "$1"; }
+function check_source {
+  [[ -d $src && ! -L $src && -f $src/Contents/Info.plist ]] || fail "找不到原版 CrossOver Preview.app。请安装 $RELEASE，或用 --source 指定原版路径。"
+  local build release
+  build=$(meta "$src" CFBundleVersion) || fail '无法读取原版构建号。'
+  release=$(meta "$src" CFBundleShortVersionString) || fail '无法读取原版版本。'
+  print "版本：$release（$build）"
+  [[ $build == $BUILD && $release == $RELEASE && $(meta "$src" CFBundleExecutable) == 'CrossOver Preview' ]] || fail "仅支持 CrossOver Preview $RELEASE（$BUILD），请勿跨版本套用。"
+  [[ -f $src/$LIB && ! -L $src/$LIB && -x $src/$LOADER ]] || fail '找不到完整的 ARM64 Wine 运行库。'
+  local digest=$(sha "$src/$LIB")
+  print "原版 ntdll.so：$digest"
+  [[ $digest == $ORIGINAL ]] || fail '原版模块校验不符。请使用未打补丁的官方 Preview。'
+  codesign --verify --deep --strict -R="$REQ" "$src" || fail '原版 CodeWeavers 签名无效，请使用完整的官方安装包。'
+  print '原版官方签名通过。'
+}
+function check_copy {
+  local bundle=$1
+  [[ -d $bundle && ! -L $bundle && -f $bundle/$LIB && ! -L $bundle/$LIB && -x $bundle/$LOADER ]] || return 1
+  [[ $(meta "$bundle" CFBundleVersion) == $BUILD && $(meta "$bundle" CFBundleIdentifier) == com.codeweavers.CrossOver ]] || return 1
+  [[ $(sha "$bundle/$LIB") == $PATCHED ]] || return 1
+  codesign --verify --strict "$bundle/$LIB" && verify_app "$bundle"
+}
+function check_idle {
+  local running
+  running=$(ps -ax -o comm=) || fail '无法检查运行中的进程。'
+  if [[ $running == *"$target/Contents/"* || $running == *"$src/Contents/"* ||
+        $running == *'/CrossOver Preview'*.app/Contents/MacOS/'CrossOver Preview'* ||
+        $running == *'/CrossOver Preview'*.app/Contents/SharedSupport/CrossOver/bin/wineserver-* ]]; then
+    fail '请先退出 CrossOver Preview 及其正在运行的游戏，再重试。工具不会强制结束进程。'
+  fi
+}
+function show_copy {
+  print "修复副本：$target"
+  print '从这个副本打开原神所在的 ARM64 容器，确认 MSync 已开启，再启动游戏。'
+  print '副本与原版共用容器。切换版本前请先退出游戏和 CrossOver。'
+  if (( reveal )); then open -R "$target" || print '请在访达中手动打开上述路径。'; fi
+}
+# Bind removal to the exact installed directory and sealed app. Renamed, moved
+# or replaced applications must never be removed by an old receipt.
+function identity {
+  stat -f '%d:%i:%B' "$1"
+  sha "$1/Contents/MacOS/CrossOver Preview"
+  sha "$1/Contents/_CodeSignature/CodeResources"
+  print -r -- "$target"
+}
+function owned {
+  [[ -f $receipt && ! -L $receipt && -d $target && ! -L $target ]] || return 1
+  [[ "$(identity "$target")" == "$(<"$receipt")" ]]
+}
+function apply_delta {
+  local module=$1
+  [[ -f $module && ! -L $module && ! $module -ef "$src/$LIB" && $(sha "$module") == $ORIGINAL ]] || fail '临时模块检查失败。'
+  chmod u+w "$module"
+  # 0x3a9e4: read do_msync_cached, tail-call close only if zero, else return.
+  printf '\x28\xbe\x20\x18\xa8\xda\x0e\x34\xc0\x03\x5f\xd6' | dd of="$module" bs=1 seek=240100 conv=notrunc 2>/dev/null
+  # 0x4408c: pthread_exit_wrapper, redirect only close(data->alert_fd).
+  printf '\x56\xda\xff\x97' | dd of="$module" bs=1 seek=278668 conv=notrunc 2>/dev/null
+  [[ $(sha "$module") == $UNSIGNED_PATCH ]] || fail '写入差异后的模块校验失败。'
+  codesign --force --sign - --timestamp=none --identifier com.codeweavers.CrossOver.lib.ntdll_so "$module"
+  [[ $(sha "$module") == $PATCHED ]] || fail '本机重签后的模块与实测版本不一致，已停止安装。'
+  print "补丁 ntdll.so：$PATCHED"
+}
+function publish_copy {
+  # NSFileManager refuses an existing destination, including an existing folder.
+  osascript -l JavaScript - "$1" "$2" <<'JS'
+ObjC.import('Foundation')
+function run(args) {
+  const error = Ref()
+  if (!$.NSFileManager.defaultManager.moveItemAtPathToPathError(args[0],args[1],error))
+    throw Error(ObjC.unwrap(error[0].localizedDescription))
+}
+JS
+}
+function install_copy {
+  if present "$target"; then
+    owned && check_copy "$target" || fail "同名项目已存在，未覆盖。请先检查或移走：$target"
+    print '已经安装，补丁哈希及整包签名复核通过。'
+    show_copy
+    return
+  fi
+  check_idle
+  print '[1/4] 检查原版和 ARM64 Wine'
+  check_source
+  [[ -w $out ]] || fail "目录不可写：$out"
+  stage=$(mktemp -d "$out/.Genshin-MSync.XXXXXXXX") || fail '无法创建临时目录。'
+  local copy="$stage/$NAME" ver item
+  print '[2/4] 创建临时副本，原版保持不变'
+  cp -cR "$src" "$copy" || fail '复制失败，请检查磁盘空间和目录权限。'
+  [[ ${copy:A} == "$stage/$NAME" && ! "$copy/Contents/MacOS/CrossOver Preview" -ef "$src/Contents/MacOS/CrossOver Preview" ]] || fail '副本路径异常。'
+  for item in "$copy/$LIB" "$copy/Contents/MacOS/CrossOver Preview" "$copy/Contents/_CodeSignature/CodeResources"; do
+    [[ ${item:A} == "$copy/"* && -f $item && ! -L $item ]] || fail '临时副本文件路径异常。'
+  done
+  print '[3/4] 应用 16 字节差异并本地签名'
+  apply_delta "$copy/$LIB"
+  codesign --force --sign - --preserve-metadata=identifier,entitlements --timestamp=none "$copy" || fail '副本签名失败。'
+  print '[4/4] 验证签名、原版完整性和 Wine 启动'
+  check_copy "$copy" || fail '修复副本验证失败。'
+  cmp "$src/$LOADER" "$copy/$LOADER" || fail 'Wine 加载器不一致。'
+  ver=$(WINEPREFIX="$stage/probe" WINEMSYNC=1 "$copy/$LOADER" --version) || fail 'ARM64 Wine 版本测试失败。'
+  [[ $ver == wine-11.23-8960-gaa9ede6446f ]] || fail "Wine 版本异常：$ver"
+  print "Wine 启动通过：$ver"
+  [[ $(sha "$src/$LIB") == $ORIGINAL ]] && verify_app "$src" || fail '原版在安装期间发生变化。'
+  check_idle
+  identity "$copy" > "$stage/receipt"
+  publish_copy "$copy" "$target" || fail '无法放置修复副本，请检查同名文件和目录权限。'
+  mv -f "$stage/receipt" "$receipt" || fail "副本已生成，但安装记录保存失败，请手动管理 $target"
+  print '安装成功，已通过完整性检查。'
+  show_copy
+}
+function remove_copy {
+  if ! present "$target"; then print '没有检测到补丁副本，无需恢复。'; return; fi
+  owned && check_copy "$target" || fail '安装记录或副本校验不符，已保留同名项目。'
+  check_idle
+  print "仅将以下副本移到废纸篓，保留原版、容器和游戏：\n$target"
+  if (( ! yes )); then
+    local answer=''
+    read -r 'answer?输入 y 确认，直接回车取消：' || answer=''
+    [[ $answer == [yY] ]] || { print '已取消。'; return; }
+  fi
+  check_idle
+  owned && check_copy "$target" || fail '副本已经变化，操作取消。'
+  if [[ -x /usr/bin/trash ]]; then
+    /usr/bin/trash "$target" || fail '未能移到废纸篓，请从访达手动移除。'
+  else
+    osascript -l JavaScript - "$target" <<'JS'
+ObjC.import('Foundation')
+function run(args) {
+  if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError($.NSURL.fileURLWithPath(args[0]),null,null))
+    throw Error('请从访达手动移除副本。')
+}
+JS
+  fi
+  ! present "$target" || fail '同名项目仍然存在，请手动检查。'
+  rm -f "$receipt"
+  print '副本已移到废纸篓。可继续使用原版 CrossOver Preview。'
+}
+if [[ -z $src ]]; then
+  src='/Applications/CrossOver Preview.app'
+  if ! present "$src" && present "$HOME/Applications/CrossOver Preview.app"; then src="$HOME/Applications/CrossOver Preview.app"; fi
+fi
+if [[ -z $out ]]; then
+  out=/Applications
+  if ! present "$out/$NAME" && { present "$HOME/Applications/$NAME" || [[ ! -w $out || ${src:h} == "$HOME/Applications" ]]; }; then
+    out="$HOME/Applications"
+    if [[ $action == install ]]; then mkdir -p "$out"; fi
+  fi
+fi
+src=${src:a}
+out=${out:A}
+target="$out/$NAME"
+[[ $out != *.app && $out != *.app/* && $target != "${src:A}" && $out != "${src:A}"/* ]] || fail '目标目录不能在应用包内，也不能指向原版。'
+print -r -- "原版：$src"
+print -r -- "目标：$target"
+[[ $(sysctl -n hw.optional.arm64 2>/dev/null) == 1 ]] || fail '仅支持 Apple 芯片 Mac。'
+key=$(printf '%s' "$target" | shasum -a 256 | cut -d ' ' -f 1)
+receipt="$STATE/$key.receipt"
+if [[ $action == diagnose ]]; then
+  diagnostic=0
+  if ! present "$target"; then print '尚未安装。'
+  elif owned && check_copy "$target"; then print "已安装，签名及 SHA-256 通过：$PATCHED"
+  else print '警告：同名项目未通过安装记录或签名检查。'; diagnostic=1; fi
+  check_source
+  print '环境检测完成。请在原神对应的 ARM64 容器中确认 MSync 开关。'
+  exit $diagnostic
+fi
+[[ -d $out ]] || fail "未找到输出目录：$out"
+mkdir -p "$STATE"
+zmodload zsh/system
+: >> "$STATE/operation.lock"
+zsystem flock -t 0 -f lockfd "$STATE/operation.lock" || fail '已有安装或恢复操作正在进行，请稍后重试。'
+if [[ $action == install ]]; then install_copy; else remove_copy; fi
