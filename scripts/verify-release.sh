@@ -1,12 +1,12 @@
 #!/bin/zsh -f
 set -euo pipefail
 root=${0:A:h:h}
-zipfile=${1:-$root/dist/Genshin-MSync-Patch-v1.0.0.zip}
+zipfile=${1:-$root/dist/Genshin-MSync-Patch-v1.1.0.zip}
 zipfile=${zipfile:A}
 tmp=$(mktemp -d -t GenshinMSyncVerify)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "${zipfile:h}"
-[[ ${zipfile:t} == Genshin-MSync-Patch-v1.0.0.zip ]]
+[[ ${zipfile:t} == Genshin-MSync-Patch-v1.1.0.zip ]]
 shasum -a 256 -c SHA256SUMS
 ditto -x -k "$zipfile" "$tmp"
 cd "$tmp/${zipfile:t:r}"

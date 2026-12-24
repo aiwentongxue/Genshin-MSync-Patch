@@ -5,13 +5,32 @@ set -eu
 setopt pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
-readonly VERSION=1.0.0 BUILD=27.0.0.41428 RELEASE=20261211
+readonly VERSION=1.1.0
 readonly NAME='CrossOver Preview-Genshin-MSyncFix.app'
 readonly LIB='Contents/SharedSupport/CrossOver/lib/wine/aarch64-unix/ntdll.so'
 readonly LOADER="${LIB:h}/wine.app/Contents/MacOS/wine"
-readonly ORIGINAL=127f0c0f22a1958cb5f1e092c2174253c88db5271a34751dc6bd4bcb4e3cf149
-readonly UNSIGNED_PATCH=61d970aab85fbcb35f2b54d6f802ac3ea1503ea8417b52a09898e7433de8238e
-readonly PATCHED=45ab53537fc7132662c69cfc5f28d9814d09ea03cf81c58c993b7bdedb6598eb
+# Each verified date/build pair has its own code layout and module hashes.
+function select_build {
+  case "$1/$2" in
+    20261223/27.0.0.41531)
+      ORIGINAL=c1a5a1c1443af3e5140a5e6a79a70102b3b7d1b396b9a32a8fd66cc88849ab80
+      UNSIGNED_PATCH=a622261b288a2b1f08c1b1600affd237d7d0e94ec6cace2b521b36082978053e
+      PATCHED=6e69f02d9d80fb720e59b8e72c9d695d936b6824b86b23b3fa1b7bc49a0debda
+      WINE_VERSION=wine-12.0-rc2-8967-ga92c2647f93
+      STUB_OFFSET=0x2cac4 STUB_BYTES='\x28\xb7\x27\x18\x88\x1f\x16\x34\xc0\x03\x5f\xd6'
+      CALL_OFFSET=0x449dc CALL_BYTES='\x3a\xa0\xff\x97'
+      ;;
+    20261211/27.0.0.41428)
+      ORIGINAL=127f0c0f22a1958cb5f1e092c2174253c88db5271a34751dc6bd4bcb4e3cf149
+      UNSIGNED_PATCH=61d970aab85fbcb35f2b54d6f802ac3ea1503ea8417b52a09898e7433de8238e
+      PATCHED=45ab53537fc7132662c69cfc5f28d9814d09ea03cf81c58c993b7bdedb6598eb
+      WINE_VERSION=wine-11.23-8960-gaa9ede6446f
+      STUB_OFFSET=0x3a9e4 STUB_BYTES='\x28\xbe\x20\x18\xa8\xda\x0e\x34\xc0\x03\x5f\xd6'
+      CALL_OFFSET=0x4408c CALL_BYTES='\x56\xda\xff\x97'
+      ;;
+    *) return 1 ;;
+  esac
+}
 readonly REQ='anchor apple generic and identifier "com.codeweavers.CrossOver" and certificate leaf[subject.OU] = "9C6B7X7Z8E"'
 readonly STATE="$HOME/Library/Application Support/Genshin-MSync-Patch"
 readonly LOGS="$HOME/Library/Logs/Genshin-MSync-Patch"
@@ -60,12 +79,13 @@ function meta { plutil -extract "$2" raw -o - "$1/Contents/Info.plist"; }
 function present { [[ -e $1 || -L $1 ]]; }
 function verify_app { codesign --verify --deep --strict "$1"; }
 function check_source {
-  [[ -d $src && ! -L $src && -f $src/Contents/Info.plist ]] || fail "找不到原版 CrossOver Preview.app。请安装 $RELEASE，或用 --source 指定原版路径。"
+  [[ -d $src && ! -L $src && -f $src/Contents/Info.plist ]] || fail "找不到原版 CrossOver Preview.app。请安装受支持的版本，或用 --source 指定原版路径。"
   local build release
   build=$(meta "$src" CFBundleVersion) || fail '无法读取原版构建号。'
   release=$(meta "$src" CFBundleShortVersionString) || fail '无法读取原版版本。'
   print "版本：$release（$build）"
-  [[ $build == $BUILD && $release == $RELEASE && $(meta "$src" CFBundleExecutable) == 'CrossOver Preview' ]] || fail "仅支持 CrossOver Preview $RELEASE（$BUILD），请勿跨版本套用。"
+  select_build "$release" "$build" && [[ $(meta "$src" CFBundleExecutable) == 'CrossOver Preview' ]] ||
+    fail '仅支持 CrossOver Preview 20261223（27.0.0.41531）和 20261211（27.0.0.41428），请勿跨版本套用。'
   [[ -f $src/$LIB && ! -L $src/$LIB && -x $src/$LOADER ]] || fail '找不到完整的 ARM64 Wine 运行库。'
   local digest=$(sha "$src/$LIB")
   print "原版 ntdll.so：$digest"
@@ -76,7 +96,11 @@ function check_source {
 function check_copy {
   local bundle=$1
   [[ -d $bundle && ! -L $bundle && -f $bundle/$LIB && ! -L $bundle/$LIB && -x $bundle/$LOADER ]] || return 1
-  [[ $(meta "$bundle" CFBundleVersion) == $BUILD && $(meta "$bundle" CFBundleIdentifier) == com.codeweavers.CrossOver ]] || return 1
+  # A valid older copy remains removable even after the original is updated.
+  local ORIGINAL UNSIGNED_PATCH PATCHED WINE_VERSION STUB_OFFSET STUB_BYTES CALL_OFFSET CALL_BYTES
+  select_build "$(meta "$bundle" CFBundleShortVersionString)" "$(meta "$bundle" CFBundleVersion)" || return 1
+  [[ $(meta "$bundle" CFBundleIdentifier) == com.codeweavers.CrossOver &&
+     $(meta "$bundle" CFBundleExecutable) == 'CrossOver Preview' ]] || return 1
   [[ $(sha "$bundle/$LIB") == $PATCHED ]] || return 1
   codesign --verify --strict "$bundle/$LIB" && verify_app "$bundle"
 }
@@ -111,10 +135,9 @@ function apply_delta {
   local module=$1
   [[ -f $module && ! -L $module && ! $module -ef "$src/$LIB" && $(sha "$module") == $ORIGINAL ]] || fail '临时模块检查失败。'
   chmod u+w "$module"
-  # 0x3a9e4: read do_msync_cached, tail-call close only if zero, else return.
-  printf '\x28\xbe\x20\x18\xa8\xda\x0e\x34\xc0\x03\x5f\xd6' | dd of="$module" bs=1 seek=240100 conv=notrunc 2>/dev/null
-  # 0x4408c: pthread_exit_wrapper, redirect only close(data->alert_fd).
-  printf '\x56\xda\xff\x97' | dd of="$module" bs=1 seek=278668 conv=notrunc 2>/dev/null
+  # Load do_msync_cached and call close only if zero. Redirect only close(data->alert_fd).
+  printf '%b' "$STUB_BYTES" | dd of="$module" bs=1 seek=$((STUB_OFFSET)) conv=notrunc 2>/dev/null
+  printf '%b' "$CALL_BYTES" | dd of="$module" bs=1 seek=$((CALL_OFFSET)) conv=notrunc 2>/dev/null
   [[ $(sha "$module") == $UNSIGNED_PATCH ]] || fail '写入差异后的模块校验失败。'
   codesign --force --sign - --timestamp=none --identifier com.codeweavers.CrossOver.lib.ntdll_so "$module"
   [[ $(sha "$module") == $PATCHED ]] || fail '本机重签后的模块与实测版本不一致，已停止安装。'
@@ -134,7 +157,11 @@ JS
 function install_copy {
   if present "$target"; then
     owned && check_copy "$target" || fail "同名项目已存在，未覆盖。请先检查或移走：$target"
-    print '已经安装，补丁哈希及整包签名复核通过。'
+    local installed=$(meta "$target" CFBundleVersion)
+    if [[ -f $src/Contents/Info.plist && $(meta "$src" CFBundleVersion) != "$installed" ]]; then
+      fail "已有副本基于 $installed，与当前原版构建不同。已保留副本。请先运行「一键恢复.command」移除旧副本，再安装。"
+    fi
+    print "已经安装（$installed），补丁哈希及整包签名复核通过。"
     show_copy
     return
   fi
@@ -157,7 +184,7 @@ function install_copy {
   check_copy "$copy" || fail '修复副本验证失败。'
   cmp "$src/$LOADER" "$copy/$LOADER" || fail 'Wine 加载器不一致。'
   ver=$(WINEPREFIX="$stage/probe" WINEMSYNC=1 "$copy/$LOADER" --version) || fail 'ARM64 Wine 版本测试失败。'
-  [[ $ver == wine-11.23-8960-gaa9ede6446f ]] || fail "Wine 版本异常：$ver"
+  [[ $ver == "$WINE_VERSION" ]] || fail "Wine 版本异常：$ver"
   print "Wine 启动通过：$ver"
   [[ $(sha "$src/$LIB") == $ORIGINAL ]] && verify_app "$src" || fail '原版在安装期间发生变化。'
   check_idle
@@ -217,7 +244,7 @@ receipt="$STATE/$key.receipt"
 if [[ $action == diagnose ]]; then
   diagnostic=0
   if ! present "$target"; then print '尚未安装。'
-  elif owned && check_copy "$target"; then print "已安装，签名及 SHA-256 通过：$PATCHED"
+  elif owned && check_copy "$target"; then print "已安装 $(meta "$target" CFBundleVersion)，签名及 SHA-256 通过：$(sha "$target/$LIB")"
   else print '警告：同名项目未通过安装记录或签名检查。'; diagnostic=1; fi
   check_source
   print '环境检测完成。请在原神对应的 ARM64 容器中确认 MSync 开关。'

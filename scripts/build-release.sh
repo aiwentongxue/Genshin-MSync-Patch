@@ -1,7 +1,7 @@
 #!/bin/zsh -f
 set -euo pipefail
 cd "${0:A:h:h}"
-name=Genshin-MSync-Patch-v1.0.0
+name=Genshin-MSync-Patch-v1.1.0
 mkdir -p dist
 tmp=$(mktemp -d "$PWD/dist/.build.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -22,7 +22,7 @@ with ZipFile(str(root) + ".zip", "w") as archive:
     for item in sorted(root.rglob("*")):
         if not item.is_file():
             continue
-        info = ZipInfo(item.as_posix(), (2026, 12, 20, 0, 0, 0))
+        info = ZipInfo(item.as_posix(), (2026, 12, 24, 0, 0, 0))
         info.create_system = 3
         info.external_attr = (0o100755 if item.stat().st_mode & 0o111 else 0o100644) << 16
         archive.writestr(info, item.read_bytes(), compress_type=ZIP_DEFLATED)
